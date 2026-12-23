@@ -17,17 +17,52 @@ import {
   ClipboardCheck,
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+const LOCAL_API = import.meta.env.DEV && !import.meta.env.VITE_NETLIFY_DEV ? 'http://localhost:8000' : '';
+const API_BASE = (import.meta.env.VITE_API_BASE || LOCAL_API).replace(/\/$/, '');
+const USE_NETLIFY_API = !API_BASE;
 
 const FIELDS = ['All', 'Education', 'Agriculture', 'Healthcare', 'Women & Welfare', 'Housing'];
 const STATES = ['All', 'All India', 'Tamil Nadu', 'Karnataka', 'Kerala', 'Maharashtra'];
+const INITIAL_LOGIN = { identifier: '', password: '' };
+const INITIAL_PROFILE = {
+  full_name: '',
+  father_or_spouse_name: '',
+  age: 22,
+  email: '',
+  mobile: '',
+  password: '',
+  state: 'Tamil Nadu',
+  district: 'Chennai',
+  community_category: 'BC/OBC',
+  annual_income: 180000,
+  education_qualification: 'B.E. / B.Tech',
+};
+
+async function postJson(path, payload, fallback, headers = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(payload),
+  }).catch(() => {
+    throw new Error('The portal could not connect. Please try again.');
+  });
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const detail = data?.detail;
+    const message = Array.isArray(detail) ? detail[0]?.msg : detail;
+    if (response.status === 429) throw new Error('Too many attempts. Wait a minute and try again.');
+    throw new Error(typeof message === 'string' ? message : fallback);
+  }
+  return data;
+}
 
 export default function App() {
   const [authMode, setAuthMode] = useState('login');
   const [currentUser, setCurrentUser] = useState(null);
   const [statusMsg, setStatusMsg] = useState('');
-  const [captchaInput, setCaptchaInput] = useState('');
-  const [captchaCode] = useState('TN7R9B');
+  const [sessionLoading, setSessionLoading] = useState(USE_NETLIFY_API);
+  const [authPending, setAuthPending] = useState(false);
 
   // 4 Unified Dashboard Modules: schemes | applications | exams | prep
   const [activeModule, setActiveModule] = useState('schemes');
@@ -60,22 +95,11 @@ export default function App() {
     declaration: false,
   });
 
-  const [loginForm, setLoginForm] = useState({ identifier: '', password: '' });
-  const [regForm, setRegForm] = useState({
-    full_name: '',
-    father_or_spouse_name: '',
-    age: 22,
-    email: '',
-    mobile: '',
-    password: '',
-    state: 'Tamil Nadu',
-    district: 'Chennai',
-    community_category: 'BC/OBC',
-    annual_income: 180000,
-    education_qualification: 'B.E. / B.Tech',
-  });
+  const [loginForm, setLoginForm] = useState(INITIAL_LOGIN);
+  const [regForm, setRegForm] = useState(INITIAL_PROFILE);
+  const applicationHeaders = USE_NETLIFY_API ? {} : { 'x-user-id': String(currentUser?.id) };
 
-  const fetchItems = async (type) => {
+  const fetchItems = async (type, signal) => {
     try {
       const qs = new URLSearchParams({
         item_type: type,
@@ -83,18 +107,20 @@ export default function App() {
         field: type === 'scheme' ? fieldFilter : 'All',
         state: stateFilter,
       });
-      const res = await fetch(`${API_BASE}/api/schemes?${qs.toString()}`);
-      if (res.ok) setItems(await res.json());
+      const res = await fetch(`${API_BASE}/api/schemes?${qs.toString()}`, { signal });
+      if (!res.ok) throw new Error();
+      setItems(await res.json());
     } catch {
-      setStatusMsg('Backend not reachable yet; start FastAPI on :8000.');
+      if (!signal?.aborted) setStatusMsg('Could not load the catalog. Please try again.');
     }
   };
 
-  const fetchCompleted = async () => {
+  const fetchCompleted = async (signal) => {
     if (!currentUser || currentUser.role === 'admin') return;
     try {
       const res = await fetch(`${API_BASE}/api/applications/me`, {
-        headers: { 'x-user-id': String(currentUser.id) },
+        headers: applicationHeaders,
+        signal,
       });
       if (res.ok) setCompletedApps(await res.json());
     } catch {
@@ -102,18 +128,18 @@ export default function App() {
     }
   };
 
-  const fetchExamPrep = async () => {
+  const fetchExamPrep = async (signal) => {
     try {
-      const res = await fetch(`${API_BASE}/api/exam-prep`);
+      const res = await fetch(`${API_BASE}/api/exam-prep`, { signal });
       if (res.ok) setExamPrep(await res.json());
     } catch {
       // ignore
     }
   };
 
-  const fetchAnalytics = async () => {
+  const fetchAnalytics = async (signal) => {
     try {
-      const res = await fetch(`${API_BASE}/api/admin/analytics`);
+      const res = await fetch(`${API_BASE}/api/admin/analytics`, { signal });
       if (res.ok) setAnalytics(await res.json());
     } catch {
       // ignore
@@ -121,61 +147,108 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!USE_NETLIFY_API) return;
+    const controller = new AbortController();
+    fetch('/api/auth/session', { signal: controller.signal })
+      .then(async (response) => {
+        if (response.ok) {
+          const { user } = await response.json();
+          if (!controller.signal.aborted) setCurrentUser(user);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setSessionLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
     if (!currentUser) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     if (currentUser.role === 'admin') {
-      fetchAnalytics();
-      return;
+      fetchAnalytics(signal);
+    } else {
+      fetchCompleted(signal);
+      if (activeModule === 'schemes') fetchItems('scheme', signal);
+      else if (activeModule === 'exams') fetchItems('exam', signal);
+      else if (activeModule === 'prep') fetchExamPrep(signal);
     }
-    fetchCompleted();
-    if (activeModule === 'schemes') fetchItems('scheme');
-    else if (activeModule === 'exams') fetchItems('exam');
-    else if (activeModule === 'prep') fetchExamPrep();
+    return () => controller.abort();
   }, [currentUser, activeModule, statusFilter, fieldFilter, stateFilter]);
 
-  const handleLogin = async (e) => {
-    e.preventDefault();
-    if (captchaInput.trim().toUpperCase() !== captchaCode) {
-      setStatusMsg('Captcha mismatch. Enter TN7R9B.');
-      return;
-    }
-    const res = await fetch(`${API_BASE}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(loginForm),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg(data.detail || 'Login failed');
-      return;
-    }
-    setCurrentUser(data.user);
-    setStatusMsg(`Welcome, ${data.user.full_name} (${data.user.otr_id})`);
-    setCaptchaInput('');
+  const changeAuthMode = (mode) => {
+    setAuthMode(mode);
+    setStatusMsg('');
   };
 
-  const handleRegister = async (e) => {
-    e.preventDefault();
-    const res = await fetch(`${API_BASE}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(regForm),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg(data.detail || 'Registration failed');
-      return;
+  const handleAuth = async (event) => {
+    event.preventDefault();
+    if (authPending) return;
+    const registering = authMode === 'register';
+    setAuthPending(true);
+    setStatusMsg('');
+    try {
+      const profile = {
+        ...regForm,
+        age: regForm.age === '' ? INITIAL_PROFILE.age : Number(regForm.age),
+        annual_income: regForm.annual_income === '' ? INITIAL_PROFILE.annual_income : Number(regForm.annual_income),
+      };
+      const data = await postJson(
+        registering ? '/api/auth/register' : '/api/auth/login',
+        registering ? profile : loginForm,
+        registering ? 'Could not create your account. Please try again.' : 'Could not sign in. Please try again.',
+      );
+      setCurrentUser(data.user);
+      setStatusMsg(registering
+        ? `Account created. Your OTR ID is ${data.user.otr_id}.`
+        : `Welcome, ${data.user.full_name} (${data.user.otr_id})`);
+      setLoginForm(INITIAL_LOGIN);
+      setRegForm(INITIAL_PROFILE);
+    } catch (error) {
+      setStatusMsg(error.message);
+    } finally {
+      setAuthPending(false);
     }
-    setCurrentUser(data.user);
-    setStatusMsg(`OTR Created: ${data.user.otr_id}. Profile saved.`);
+  };
+
+  const handleLogout = async () => {
+    if (authPending) return;
+    setAuthPending(true);
+    try {
+      if (USE_NETLIFY_API) await postJson('/api/auth/logout', {}, 'Could not sign out. Please try again.');
+      setCurrentUser(null);
+      changeAuthMode('login');
+      setActiveModule('schemes');
+      setItems([]);
+      setCompletedApps([]);
+      setAnalytics(null);
+      setApplyTarget(null);
+      setQuizAnswers({});
+      setQuizSubmitted(false);
+      setCompletedTopics({});
+    } catch (error) {
+      setStatusMsg(error.message);
+    } finally {
+      setAuthPending(false);
+    }
   };
 
   const handleSyncAll = async () => {
-    const res = await fetch(`${API_BASE}/api/schemes/sync`, { method: 'POST' });
-    const data = await res.json();
-    setStatusMsg(`Synced: ${data.created} added, ${data.updated} updated.`);
-    if (currentUser?.role === 'admin') fetchAnalytics();
-    else if (activeModule === 'schemes') fetchItems('scheme');
-    else if (activeModule === 'exams') fetchItems('exam');
+    try {
+      if (!USE_NETLIFY_API || currentUser.role === 'admin') {
+        const data = await postJson('/api/schemes/sync', {}, 'Could not sync the catalog. Please try again.');
+        setStatusMsg(`Synced: ${data.created} added, ${data.updated} updated.`);
+      }
+      if (currentUser.role === 'admin') await fetchAnalytics();
+      else if (activeModule === 'schemes') await fetchItems('scheme');
+      else if (activeModule === 'exams') await fetchItems('exam');
+      else if (activeModule === 'applications') await fetchCompleted();
+      else if (activeModule === 'prep') await fetchExamPrep();
+    } catch (error) {
+      setStatusMsg(error.message);
+    }
   };
 
   const openApplyModal = (item) => {
@@ -200,23 +273,16 @@ export default function App() {
       setStatusMsg('Please confirm the declaration checkbox before submitting.');
       return;
     }
-    const res = await fetch(`${API_BASE}/api/applications`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-user-id': String(currentUser.id),
-      },
-      body: JSON.stringify({ scheme_id: applyTarget.id, form_data: appForm }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg(data.detail || 'Could not submit application');
-      return;
+    try {
+      const data = await postJson('/api/applications', { scheme_id: applyTarget.id, form_data: appForm },
+        'Could not submit the application. Please try again.', applicationHeaders);
+      setApplyTarget(null);
+      setStatusMsg(`Submitted! Reference No: ${data.reference_no}`);
+      await fetchCompleted();
+      setActiveModule('applications');
+    } catch (error) {
+      setStatusMsg(error.message);
     }
-    setApplyTarget(null);
-    setStatusMsg(`Submitted! Reference No: ${data.reference_no}`);
-    await fetchCompleted();
-    setActiveModule('applications');
   };
 
   const exportCsv = () => {
@@ -249,6 +315,10 @@ export default function App() {
     );
   }, [quizSubmitted, quizAnswers, examPrep.mock_questions]);
 
+  if (sessionLoading) {
+    return <main className="min-h-screen bg-slate-100 p-8 text-center text-slate-700" role="status">Checking your session…</main>;
+  }
+
   // ---------------- LOGIN / REGISTER VIEW ----------------
   if (!currentUser) {
     return (
@@ -269,7 +339,8 @@ export default function App() {
           <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
             <div className="mb-5 flex gap-2">
               <button
-                onClick={() => setAuthMode('login')}
+                disabled={authPending}
+                onClick={() => changeAuthMode('login')}
                 className={`flex-1 rounded-lg py-2 text-sm font-semibold ${
                   authMode === 'login' ? 'bg-[#0f294a] text-white' : 'bg-slate-100 text-slate-700'
                 }`}
@@ -277,58 +348,53 @@ export default function App() {
                 <KeyRound className="mr-1 inline h-4 w-4" /> Login
               </button>
               <button
-                onClick={() => setAuthMode('register')}
+                disabled={authPending}
+                onClick={() => changeAuthMode('register')}
                 className={`flex-1 rounded-lg py-2 text-sm font-semibold ${
                   authMode === 'register' ? 'bg-[#0f294a] text-white' : 'bg-slate-100 text-slate-700'
                 }`}
               >
-                <UserPlus className="mr-1 inline h-4 w-4" /> One-Time Reg
+                <UserPlus className="mr-1 inline h-4 w-4" /> Create Account
               </button>
             </div>
 
             {statusMsg && (
-              <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+              <div role="alert" className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
                 {statusMsg}
               </div>
             )}
 
             {authMode === 'login' ? (
-              <form onSubmit={handleLogin} className="space-y-3.5 text-sm">
+              <form onSubmit={handleAuth} className="space-y-3.5 text-sm">
                 <input
                   required
                   value={loginForm.identifier}
                   onChange={(e) => setLoginForm({ ...loginForm, identifier: e.target.value })}
-                  placeholder="Username / OTR ID / Email"
+                  autoComplete="username"
+                  aria-label={USE_NETLIFY_API ? 'Email or OTR ID' : 'Username, OTR ID or Email'}
+                  placeholder={USE_NETLIFY_API ? 'Email or OTR ID' : 'Username / OTR ID / Email'}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2.5"
                 />
                 <input
                   required
                   type="password"
+                  autoComplete="current-password"
+                  aria-label="Password"
                   value={loginForm.password}
                   onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
                   placeholder="Password"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2.5"
                 />
-                <div className="flex items-center gap-2">
-                  <div className="rounded bg-slate-900 px-3 py-2 font-mono text-sm tracking-widest text-amber-300">
-                    {captchaCode}
-                  </div>
-                  <input
-                    required
-                    value={captchaInput}
-                    onChange={(e) => setCaptchaInput(e.target.value)}
-                    placeholder="Enter Captcha"
-                    className="flex-1 rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <button className="w-full rounded-lg bg-[#0f294a] py-2.5 font-semibold text-white hover:bg-blue-950">
-                  Sign In
+                <button disabled={authPending} className="w-full rounded-lg bg-[#0f294a] py-2.5 font-semibold text-white hover:bg-blue-950 disabled:opacity-60">
+                  {authPending ? 'Signing in…' : 'Sign In'}
                 </button>
               </form>
             ) : (
-              <form onSubmit={handleRegister} className="grid grid-cols-2 gap-2.5 text-xs">
+              <form onSubmit={handleAuth} className="grid grid-cols-2 gap-2.5 text-xs">
                 <input
                   required
+                  autoComplete="name"
+                  aria-label="Full name"
                   className="col-span-2 rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Full Name *"
                   value={regForm.full_name}
@@ -337,6 +403,8 @@ export default function App() {
                 <input
                   required
                   type="email"
+                  autoComplete="email"
+                  aria-label="Email"
                   className="rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Email *"
                   value={regForm.email}
@@ -344,6 +412,9 @@ export default function App() {
                 />
                 <input
                   required
+                  type="tel"
+                  autoComplete="tel"
+                  aria-label="Mobile"
                   className="rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Mobile *"
                   value={regForm.mobile}
@@ -352,26 +423,38 @@ export default function App() {
                 <input
                   required
                   type="password"
+                  autoComplete="new-password"
+                  minLength={USE_NETLIFY_API ? 8 : undefined}
+                  maxLength={USE_NETLIFY_API ? 128 : undefined}
+                  aria-label="Create password"
                   className="col-span-2 rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Create Password *"
                   value={regForm.password}
                   onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
                 />
+                {USE_NETLIFY_API && <p className="col-span-2 text-slate-600">Use at least 8 characters for your password.</p>}
                 <input
                   type="number"
+                  min="1"
+                  max="120"
+                  aria-label="Age"
                   className="rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Age"
                   value={regForm.age}
-                  onChange={(e) => setRegForm({ ...regForm, age: Number(e.target.value) })}
+                  onChange={(e) => setRegForm({ ...regForm, age: e.target.value })}
                 />
                 <input
                   type="number"
+                  min="0"
+                  max="2147483647"
+                  aria-label="Annual income"
                   className="rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Annual Income (₹)"
                   value={regForm.annual_income}
-                  onChange={(e) => setRegForm({ ...regForm, annual_income: Number(e.target.value) })}
+                  onChange={(e) => setRegForm({ ...regForm, annual_income: e.target.value })}
                 />
                 <select
+                  aria-label="State"
                   className="rounded border border-slate-300 px-2 py-2"
                   value={regForm.state}
                   onChange={(e) => setRegForm({ ...regForm, state: e.target.value })}
@@ -381,13 +464,14 @@ export default function App() {
                   ))}
                 </select>
                 <input
+                  aria-label="Qualification"
                   className="rounded border border-slate-300 px-2.5 py-2"
                   placeholder="Qualification"
                   value={regForm.education_qualification}
                   onChange={(e) => setRegForm({ ...regForm, education_qualification: e.target.value })}
                 />
-                <button className="col-span-2 rounded-lg bg-emerald-700 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800">
-                  Register &amp; Save Profile
+                <button disabled={authPending} className="col-span-2 rounded-lg bg-emerald-700 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60">
+                  {authPending ? 'Creating account…' : 'Register & Save Profile'}
                 </button>
               </form>
             )}
@@ -418,7 +502,8 @@ export default function App() {
                 <RefreshCw className="h-3.5 w-3.5" /> Sync Schemes &amp; Exams
               </button>
               <button
-                onClick={() => { setCurrentUser(null); setStatusMsg(''); }}
+                disabled={authPending}
+                onClick={handleLogout}
                 className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white"
               >
                 <LogOut className="h-3.5 w-3.5" /> Logout
@@ -523,7 +608,8 @@ export default function App() {
               <RefreshCw className="h-3.5 w-3.5" /> Refresh Data
             </button>
             <button
-              onClick={() => { setCurrentUser(null); setStatusMsg(''); }}
+              disabled={authPending}
+              onClick={handleLogout}
               className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white"
             >
               <LogOut className="h-3.5 w-3.5" /> Logout
